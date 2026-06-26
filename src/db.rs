@@ -113,8 +113,10 @@ impl Database {
             .fetch_one(&self.pool)
             .await?;
 
-        let id: i32 = result.get("id");
-        Ok(id as i64)
+        // `id` is BIGSERIAL (int8) in the schema; read it as i64 to avoid a
+        // sqlx type-mismatch panic on every insert.
+        let id: i64 = result.get("id");
+        Ok(id)
     }
 
     pub async fn transaction_exists(&self, transaction: &Transaction) -> Result<bool> {
