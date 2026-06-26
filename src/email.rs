@@ -247,6 +247,10 @@ pub fn parse_transaction_from_email(email_text: &str) -> Option<Transaction> {
         ),
         // Pattern 1: VND XX,XXX format (Vietnamese Dong, no decimal) - SPECIFIC
         (r"(?i)(\d{1,3}(?:,\d{3})*)\s*VND\b", 1),
+        // Pattern 1b: Vietnamese đồng with the đ/₫ symbol, e.g. "31.000đ" or
+        // "1.234.567 ₫". VND uses '.' (or ',') as a *thousands* separator and
+        // has no minor unit, so the number may contain either separator.
+        (r"([\d][\d.,]*)\s*(?:đ|₫)", 1),
         // Pattern 2: USD XX.XX format - SPECIFIC
         (
             r"(?i)(?:USD|EUR|GBP|JPY|AUD|CAD)\s*([\d,]+(?:\.\d{2})?)\b",
@@ -323,28 +327,39 @@ pub fn parse_transaction_from_email(email_text: &str) -> Option<Transaction> {
         if let Ok(re) = Regex::new(pattern) {
             if let Some(caps) = re.captures(&body) {
                 if let Some(amount_str) = caps.get(group) {
-                    let cleaned = amount_str.as_str().replace(',', "");
+                    let full_match = caps.get(0).map_or("", |m| m.as_str());
+                    let full_lower = full_match.to_lowercase();
+
+                    // Vietnamese đồng: thousands separator is '.' or ',' and there
+                    // is no minor unit, so strip BOTH separators. For other
+                    // currencies keep '.' as the decimal point.
+                    let is_vnd = full_lower.contains("vnd")
+                        || full_match.contains('đ')
+                        || full_match.contains('₫')
+                        || (bank == "VIB" && !full_match.contains('$'));
+
+                    let cleaned = if is_vnd {
+                        amount_str.as_str().replace(['.', ','], "")
+                    } else {
+                        amount_str.as_str().replace(',', "")
+                    };
+
                     if let Ok(parsed_amount) = cleaned.parse::<f64>() {
                         amount = Some(parsed_amount);
 
                         // Determine currency based on pattern match
-                        let full_match = caps.get(0).map_or("", |m| m.as_str()).to_lowercase();
-                        if full_match.contains("vnd") {
+                        if is_vnd {
                             currency = "VND".to_string();
-                        } else if full_match.contains("€") || full_match.contains("eur") {
+                        } else if full_lower.contains('€') || full_lower.contains("eur") {
                             currency = "EUR".to_string();
-                        } else if full_match.contains("£") || full_match.contains("gbp") {
+                        } else if full_lower.contains('£') || full_lower.contains("gbp") {
                             currency = "GBP".to_string();
-                        } else if full_match.contains("¥") || full_match.contains("jpy") {
+                        } else if full_lower.contains('¥') || full_lower.contains("jpy") {
                             currency = "JPY".to_string();
-                        } else if full_match.contains("usd") {
+                        } else if full_lower.contains("usd") {
                             currency = "USD".to_string();
-                        } else if full_match.contains("$") {
+                        } else if full_lower.contains('$') {
                             currency = "USD".to_string(); // $ usually means USD
-                        }
-                        // If no currency detected but bank is VIB, assume VND
-                        else if bank == "VIB" {
-                            currency = "VND".to_string();
                         }
 
                         break;
@@ -1063,6 +1078,28 @@ mod tests {
         let encoded = "SGVsbG8gV29ybGQ=";
         let decoded = decode_base64(encoded);
         assert_eq!(decoded, "Hello World".as_bytes());
+    }
+
+    #[test]
+    fn test_parse_real_vib_credit_card_email() {
+        // Real VIB "Thông báo giao dịch thẻ tín dụng" notification.
+        let email = include_str!("../emails/real_email_2.eml");
+        let t = parse_transaction_from_email(email).expect("VIB email should parse");
+        assert_eq!(t.amount, 58000.0);
+        assert_eq!(t.currency, "VND");
+        assert_eq!(t.bank, "VIB");
+        assert_eq!(t.r#type, "out");
+    }
+
+    #[test]
+    fn test_parse_real_apple_receipt_email() {
+        // Real Apple receipt: "TỔNG CỘNG 31.000đ" — đ symbol + dot-thousands.
+        // Regression: previously misparsed to a stray number in USD.
+        let email = include_str!("../emails/real_email_1.eml");
+        let t = parse_transaction_from_email(email).expect("Apple receipt should parse");
+        assert_eq!(t.amount, 31000.0);
+        assert_eq!(t.currency, "VND");
+        assert_eq!(t.r#type, "out");
     }
 
     #[test]
